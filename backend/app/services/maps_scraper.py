@@ -71,13 +71,24 @@ class GoogleMapsScraper:
         await self._close_browser()
     
     async def _init_browser(self):
-        """Initialize Playwright browser."""
+        """Initialize Playwright browser with anti-detection measures."""
         from playwright.async_api import async_playwright
         
         self._playwright = await async_playwright().start()
+        
+        # Anti-detection args for headless mode
+        args = [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-geolocation',
+            '--disable-blink-features=AutomationControlled',  # Hide automation
+            '--disable-dev-shm-usage',
+            '--disable-web-security',
+        ]
+        
         self._browser = await self._playwright.chromium.launch(
             headless=self.headless,
-            args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-geolocation']
+            args=args
         )
         # Context will be created per-search
         self._context = None
@@ -504,32 +515,64 @@ class GoogleMapsScraper:
         reviews = []
         
         try:
+            logger.info(f"Starting review scrape for: {outlet_url}")
+            
+            # Ensure we have a browser context and page
+            if not self._page or not self._context:
+                logger.info("Creating new browser context...")
+                self._context = await self._browser.new_context(
+                    locale='id-ID',
+                    viewport={'width': 1280, 'height': 900},
+                    permissions=[],
+                    storage_state=None
+                )
+                self._page = await self._context.new_page()
+                logger.info("✓ Browser context created")
+            
             # Navigate to outlet page
+            logger.info(f"Navigating to outlet page...")
             await self._page.goto(outlet_url, wait_until='domcontentloaded', timeout=60000)
             await asyncio.sleep(4)
+            logger.info("✓ Page loaded")
             
             # Click on reviews tab
+            logger.info("Looking for reviews tab...")
             reviews_tab = await self._page.query_selector('button[data-tab-index="1"]')
             if reviews_tab:
+                logger.info("✓ Found reviews tab, clicking...")
                 await reviews_tab.click()
                 await asyncio.sleep(2)
             else:
+                logger.warning("Reviews tab not found, trying reviews count link...")
                 # Try clicking on the reviews count
                 reviews_link = await self._page.query_selector('.F7nice')
                 if reviews_link:
+                    logger.info("✓ Found reviews link, clicking...")
                     await reviews_link.click()
                     await asyncio.sleep(2)
+                else:
+                    logger.error("Could not find any way to open reviews!")
             
             # Scroll to load more reviews
+            logger.info("Scrolling to load reviews...")
             await self._scroll_reviews_panel(max_scrolls=max_reviews // 5)
             
+            # DEBUG: Take screenshot to inspect page structure
+            from datetime import datetime
+            screenshot_name = f"debug_reviews_{datetime.now().strftime('%H%M%S')}.png"
+            await self._page.screenshot(path=screenshot_name)
+            logger.info(f"📸 Debug screenshot saved: {screenshot_name}")
+            
             # Extract reviews
+            logger.info("Extracting reviews...")
             reviews = await self._extract_reviews()
             
-            logger.info(f"Scraped {len(reviews)} reviews")
+            logger.info(f"✅ Scraped {len(reviews)} reviews")
             
         except Exception as e:
+            import traceback
             logger.error(f"Error scraping reviews: {e}")
+            logger.error(f"Traceback: {traceback.format_exc()}")
         
         return reviews[:max_reviews]
     
@@ -552,7 +595,31 @@ class GoogleMapsScraper:
         reviews = []
         
         try:
-            review_elements = await self._page.query_selector_all('.jftiEf')
+            # Primary selector based on HTML analysis: .jftiEf
+            # This is the actual review container class Google Maps uses
+            selectors_to_try = [
+                '.jftiEf[data-review-id]',  # Most specific - reviews with IDs
+                '.jftiEf',  # Original selector - confirmed correct from HTML analysis
+                'div[data-review-id]',  # Reviews by ID attribute
+                'div[role="article"]',  # Semantic fallback
+            ]
+            
+            review_elements = []
+            for selector in selectors_to_try:
+                logger.info(f"Trying selector: {selector}")
+                elements = await self._page.query_selector_all(selector)
+                logger.info(f"  → Found {len(elements)} elements")
+                if elements and len(elements) >= 3:  # Need at least 3 reviews
+                    logger.info(f"✓ Using {len(elements)} elements from {selector}")
+                    review_elements = elements
+                    break
+            
+            if not review_elements:
+                logger.error("❌ No review elements found with any selector!")
+                # Dump page HTML for debugging
+                html_sample = await self._page.evaluate('document.querySelector("[role=main]")?.innerHTML.substring(0, 1000)')
+                logger.error(f"HTML Sample: {html_sample}")
+                return []
             
             for el in review_elements:
                 try:
@@ -564,47 +631,88 @@ class GoogleMapsScraper:
                     continue
             
         except Exception as e:
+            import traceback
             logger.error(f"Error extracting reviews: {e}")
+            logger.error(f"Traceback: {traceback.format_exc()}")
         
         return reviews
     
     async def _parse_review_element(self, element) -> Optional[ScrapedReview]:
-        """Parse a single review element."""
+        """Parse a single review element using semantic selectors."""
         try:
-            # Author name
-            author_el = await element.query_selector('.d4r55')
-            author_name = await author_el.inner_text() if author_el else "Anonymous"
+            # Get all text content from element
+            full_text = await element.inner_text()
             
-            # Rating (count stars)
+            # Author name - aria-label contains the name directly!
+            # From HTML: <div class="jftiEf" aria-label="Fachreza Maulana">
+            author_name = "Anonymous"
+            aria_label = await element.get_attribute('aria-label')
+            if aria_label and len(aria_label.strip()) > 2:
+                author_name = aria_label.strip()
+            else:
+                # Fallback: try heading
+                author_heading = await element.query_selector('h3')
+                if author_heading:
+                    author_name = await author_heading.inner_text()
+            
+            # Rating - look for star images or aria-label with rating
             rating = 0
-            stars_el = await element.query_selector('.kvMYJc')
-            if stars_el:
-                star_attr = await stars_el.get_attribute('aria-label')
-                if star_attr:
-                    rating_match = re.search(r'(\d)', star_attr)
-                    if rating_match:
-                        rating = int(rating_match.group(1))
+            # Try to find rating from images (stars usually have alt="X stars")
+            star_imgs = await element.query_selector_all('img[alt*="star"]')
+            if star_imgs:
+                for img in star_imgs:
+                    alt = await img.get_attribute('alt')
+                    if alt:
+                        rating_match = re.search(r'(\d+)\s*(?:star|bintang)', alt, re.IGNORECASE)
+                        if rating_match:
+                            rating = int(rating_match.group(1))
+                            break
             
-            # Review text
+            # If no rating from images, try aria-label
+            if rating == 0:
+                elements_with_aria = await element.query_selector_all('[aria-label]')
+                for el in elements_with_aria:
+                    aria = await el.get_attribute('aria-label')
+                    if aria:
+                        rating_match = re.search(r'(\d+)\s*(?:star|bintang)', aria, re.IGNORECASE)
+                        if rating_match:
+                            rating = int(rating_match.group(1))
+                            break
+            
+            # Review text - usually the longest text block
             text = ""
-            text_el = await element.query_selector('.wiI7pd')
-            if text_el:
-                text = await text_el.inner_text()
+            # Try to find span elements with substantial text
+            text_elements = await element.query_selector_all('span')
+            max_length = 0
+            for text_el in text_elements:
+                el_text = await text_el.inner_text()
+                if len(el_text) > max_length and len(el_text) > 20:  # Minimum 20 chars for review text
+                    text = el_text
+                    max_length = len(el_text)
             
-            # Relative time
-            time_el = await element.query_selector('.rsqaWe')
-            relative_time = await time_el.inner_text() if time_el else ""
+            # Relative time - look for time element or text with "ago" pattern
+            relative_time = ""
+            time_patterns = [r'(\d+\s+(?:second|minute|hour|day|week|month|year|detik|menit|jam|hari|minggu|bulan|tahun)s?\s+(?:ago|lalu|yang lalu))']
+            for pattern in time_patterns:
+                match = re.search(pattern, full_text, re.IGNORECASE)
+                if match:
+                    relative_time = match.group(1)
+                    break
             
             # Parse relative time to approximate datetime
-            review_time = self._parse_relative_time(relative_time)
+            review_time = self._parse_relative_time(relative_time) if relative_time else None
             
-            return ScrapedReview(
-                author_name=author_name.strip(),
-                rating=rating,
-                text=text.strip(),
-                relative_time=relative_time.strip(),
-                review_time=review_time
-            )
+            # Only return if we have at least rating or text
+            if rating > 0 or len(text) > 10:
+                return ScrapedReview(
+                    author_name=author_name.strip(),
+                    rating=rating,
+                    text=text.strip(),
+                    relative_time=relative_time.strip(),
+                    review_time=review_time
+                )
+            
+            return None
             
         except Exception as e:
             logger.warning(f"Error parsing review element: {e}")

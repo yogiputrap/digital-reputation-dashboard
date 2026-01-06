@@ -32,6 +32,7 @@ class Outlet(Base):
     province = Column(String(100), nullable=True)
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
+    google_maps_url = Column(Text, nullable=True)  # URL for scraping reviews
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     

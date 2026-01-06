@@ -117,6 +117,9 @@ async def claim_outlets(
             existing.latitude = outlet_data.latitude
             existing.longitude = outlet_data.longitude
             existing.updated_at = datetime.utcnow()
+            # Update URL if provided
+            if hasattr(outlet_data, 'url') and outlet_data.url:
+                existing.google_maps_url = outlet_data.url
             
             target_outlet = existing
         else:
@@ -128,17 +131,15 @@ async def claim_outlets(
                 city="Bandung",
                 province="Jawa Barat",
                 latitude=outlet_data.latitude,
-                longitude=outlet_data.longitude
+                longitude=outlet_data.longitude,
+                google_maps_url=getattr(outlet_data, 'url', None)  # Save URL to database
             )
-            # Store URL temporarily as a custom attribute (will be used for scraping)
-            if hasattr(outlet_data, 'url') and outlet_data.url:
-                new_outlet._scrape_url = outlet_data.url
                 
             db.add(new_outlet)
             db.flush() # Flush to get ID
             
             target_outlet = new_outlet
-            new_outlet_ids.append((new_outlet.id, getattr(new_outlet, '_scrape_url', None)))
+            new_outlet_ids.append((new_outlet.id, new_outlet.google_maps_url))
         
         # Create or update initial DailyOutletStats so data appears immediately
         today = date.today()
@@ -207,10 +208,10 @@ async def _fetch_reviews_for_new_outlets(outlet_ids: List[tuple]):
                 
                 logger.info(f"Fetching reviews for {outlet.name}...")
                 
-                # Fetch reviews using scraper or API
+                # Fetch reviews using stored Google Maps URL from database
                 reviews_data = await google_places_client.get_place_reviews(
                     outlet.place_id,
-                    outlet_url
+                    outlet.google_maps_url  # Use URL from database, not parameter
                 )
                 
                 if reviews_data:

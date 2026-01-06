@@ -280,7 +280,8 @@ class GooglePlacesClient:
         try:
             from app.services.maps_scraper import GoogleMapsScraper
             
-            async with GoogleMapsScraper(headless=True) as scraper:
+            # Use headless=False as Google Maps blocks headless browsers
+            async with GoogleMapsScraper(headless=False) as scraper:
                 reviews = await scraper.get_outlet_reviews(outlet_url, max_reviews=30)
                 
                 # Convert to expected format
@@ -292,13 +293,15 @@ class GooglePlacesClient:
                         "rating": review.rating,
                         "text": review.text,
                         "language": "id",
-                        "review_time": review.review_time.isoformat() if review.review_time else None
+                        "review_time": review.review_time  # Keep as datetime object for SQLite
                     })
                 
                 return result
                 
         except Exception as e:
-            logger.error(f"Review scraper error: {e}")
+            import traceback
+            logger.error(f"Error scraping reviews: {e}")
+            logger.error(f"Traceback: {traceback.format_exc()}")
             return []
     
     async def _real_search_outlets(self) -> List[Dict[str, Any]]:

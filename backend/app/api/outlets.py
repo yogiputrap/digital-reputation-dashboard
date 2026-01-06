@@ -166,10 +166,8 @@ async def refresh_outlet_reviews(
         from app.services.google_places import google_places_client
         from app.models import Review
         
-        # Fetch reviews for this outlet
-        # Use outlet URL if available for scraping, otherwise use place_id
-        outlet_url = getattr(outlet, 'url', None)
-        reviews_data = await google_places_client.get_place_reviews(outlet.place_id, outlet_url)
+        # Fetch reviews for this outlet using stored Google Maps URL
+        reviews_data = await google_places_client.get_place_reviews(outlet.place_id, outlet.google_maps_url)
         
         new_reviews_count = 0
         
